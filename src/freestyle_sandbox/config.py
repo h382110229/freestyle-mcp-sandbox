@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -15,6 +18,8 @@ DEFAULT_SNAPSHOT = "freestyle/ubuntu-sm"
 DEFAULT_MAX_MINUTES = 60
 DEFAULT_IDLE_TIMEOUT_SECONDS = 300
 DEFAULT_MAX_CONCURRENT_VMS = 4
+DEFAULT_RCLONE_REMOTE = "gdrive"
+DEFAULT_RCLONE_BASE_PATH = "freestyle-sandbox"
 MANAGED_BY_LABEL = "freestyle-mcp-sandbox"
 
 
@@ -40,6 +45,14 @@ def _parse_int_env(name: str, default: int, *, minimum: int = 1) -> int:
     return parsed
 
 
+def _optional_env(name: str) -> str | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    return stripped or None
+
+
 @dataclass(frozen=True)
 class SandboxConfig:
     """Runtime configuration for FreestyleClient and SandboxRunner."""
@@ -52,6 +65,11 @@ class SandboxConfig:
     idle_timeout_seconds: int = DEFAULT_IDLE_TIMEOUT_SECONDS
     max_concurrent_vms: int = DEFAULT_MAX_CONCURRENT_VMS
     http_timeout_seconds: float = 60.0
+    rclone_conf_base64: str | None = None
+    rclone_conf_path: str | None = None
+    rclone_remote: str = DEFAULT_RCLONE_REMOTE
+    rclone_base_path: str = DEFAULT_RCLONE_BASE_PATH
+    rclone_root_folder_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.default_snapshot or not self.default_snapshot.strip():
@@ -94,6 +112,8 @@ class SandboxConfig:
             os.environ.get("FREESTYLE_SSH_HOST", DEFAULT_SSH_HOST).strip() or DEFAULT_SSH_HOST
         )
         api_key = os.environ.get("FREESTYLE_API_KEY", "").strip()
+        rclone_remote = _optional_env("RCLONE_REMOTE") or DEFAULT_RCLONE_REMOTE
+        rclone_base_path = _optional_env("RCLONE_BASE_PATH") or DEFAULT_RCLONE_BASE_PATH
 
         return cls(
             api_key=api_key,
@@ -107,4 +127,60 @@ class SandboxConfig:
             max_concurrent_vms=_parse_int_env(
                 "SANDBOX_MAX_CONCURRENT_VMS", DEFAULT_MAX_CONCURRENT_VMS, minimum=1
             ),
+            rclone_conf_base64=_optional_env("RCLONE_CONF_BASE64"),
+            rclone_conf_path=_optional_env("RCLONE_CONF_PATH"),
+            rclone_remote=rclone_remote,
+            rclone_base_path=rclone_base_path,
+            rclone_root_folder_id=_optional_env("RCLONE_ROOT_FOLDER_ID"),
         )
+
+
+def _read_rclone_conf_file(path_value: str | Path, *, source_label: str) -> bytes:
+    target = Path(path_value).expanduser()
+    try:
+        data = target.read_bytes()
+    except OSError as exc:
+        raise ConfigurationError(
+            f"Unable to read rclone config file from {source_label}: {type(exc).__name__}."
+        ) from exc
+    if not data.strip():
+        raise ConfigurationError(f"rclone config file from {source_label} is empty.")
+    return data
+
+
+def load_rclone_conf_bytes(
+    config: SandboxConfig,
+    override_path: str | Path | None = None,
+) -> bytes:
+    """Resolve raw `rclone.conf` bytes without logging or exposing secret contents.
+
+    Precedence:
+    1. `override_path` (explicit CLI/MCP path)
+    2. `config.rclone_conf_base64` (`RCLONE_CONF_BASE64`, strictly validated)
+    3. `config.rclone_conf_path` (`RCLONE_CONF_PATH`)
+    """
+    if override_path is not None and str(override_path).strip():
+        return _read_rclone_conf_file(str(override_path).strip(), source_label="override_path")
+
+    if config.rclone_conf_base64 and config.rclone_conf_base64.strip():
+        compact = "".join(config.rclone_conf_base64.split())
+        try:
+            decoded = base64.b64decode(compact, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ConfigurationError(
+                "RCLONE_CONF_BASE64 is not valid base64. Re-encode your rclone.conf using "
+                "`base64 -w 0 < rclone.conf`."
+            ) from exc
+        if not decoded.strip():
+            raise ConfigurationError("RCLONE_CONF_BASE64 decoded to empty content.")
+        return decoded
+
+    if config.rclone_conf_path and config.rclone_conf_path.strip():
+        return _read_rclone_conf_file(
+            config.rclone_conf_path.strip(), source_label="RCLONE_CONF_PATH"
+        )
+
+    raise ConfigurationError(
+        "No rclone configuration provided. Set RCLONE_CONF_BASE64 (recommended), "
+        "set RCLONE_CONF_PATH, or pass --rclone-conf-path / rclone_conf_path."
+    )

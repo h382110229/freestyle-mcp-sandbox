@@ -7,9 +7,9 @@ import json
 import sys
 from typing import Any
 
-from .artifacts import pull_file, upload_artifacts_rclone
+from .artifacts import pull_file, redact_rclone_secrets, upload_artifacts_rclone
 from .client import FreestyleClient
-from .config import DEFAULT_SNAPSHOT, SandboxConfig
+from .config import DEFAULT_SNAPSHOT, SandboxConfig, load_rclone_conf_bytes
 from .exceptions import (
     ArtifactSecurityError,
     ConfigurationError,
@@ -34,10 +34,19 @@ def _emit_ok(data: Any, *, as_json: bool) -> None:
         print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
-def _emit_error(exc: Exception, *, as_json: bool) -> int:
+def _emit_error(
+    exc: Exception,
+    *,
+    as_json: bool,
+    config: SandboxConfig | None = None,
+) -> int:
     err_type = type(exc).__name__
     code = getattr(exc, "code", "ERROR")
-    message = str(exc)
+    message = redact_rclone_secrets(
+        str(exc),
+        api_key=config.api_key if config else None,
+        rclone_conf_base64=config.rclone_conf_base64 if config else None,
+    )
 
     if isinstance(exc, SandboxTimeoutError):
         exit_code = EXIT_TIMEOUT
@@ -249,10 +258,32 @@ def _build_parser() -> argparse.ArgumentParser:
     p_art_rc.add_argument("--source-dir", required=True)
     p_art_rc.add_argument("--agent", required=True)
     p_art_rc.add_argument("--task-id", required=True)
-    p_art_rc.add_argument("--root-folder-id", required=True)
-    p_art_rc.add_argument("--remote", default="gdrive")
-    p_art_rc.add_argument("--base-path", default="freestyle-sandbox")
+    p_art_rc.add_argument(
+        "--root-folder-id",
+        default=None,
+        help="Google Drive root folder ID (falls back to RCLONE_ROOT_FOLDER_ID).",
+    )
+    p_art_rc.add_argument(
+        "--remote",
+        default=None,
+        help="rclone remote name (falls back to RCLONE_REMOTE or 'gdrive').",
+    )
+    p_art_rc.add_argument(
+        "--base-path",
+        default=None,
+        help="Remote base path (falls back to RCLONE_BASE_PATH or 'freestyle-sandbox').",
+    )
     p_art_rc.add_argument("--op", default="copy", help="rclone operation (only 'copy' is allowed).")
+    p_art_rc.add_argument(
+        "--rclone-conf-path",
+        default=None,
+        help="Override path to local rclone.conf (highest precedence before RCLONE_CONF_BASE64).",
+    )
+    p_art_rc.add_argument(
+        "--no-auto-install-rclone",
+        action="store_true",
+        help="Do not attempt to auto-install rclone inside the VM if missing.",
+    )
     p_art_rc.add_argument("--dry-run", action="store_true")
 
     # cleanup
@@ -280,12 +311,13 @@ def _dispatch(args: argparse.Namespace, config: SandboxConfig) -> tuple[Any, int
             source_dir=args.source_dir,
             agent=args.agent,
             task_id=args.task_id,
-            root_folder_id=args.root_folder_id,
-            remote=args.remote,
-            base_path=args.base_path,
+            root_folder_id=args.root_folder_id or config.rclone_root_folder_id,
+            remote=args.remote or config.rclone_remote,
+            base_path=args.base_path or config.rclone_base_path,
             operation=args.op,
             dry_run=True,
             vm_id=args.vm_id,
+            auto_install_rclone=not args.no_auto_install_rclone,
         )
         return data, EXIT_OK
 
@@ -365,17 +397,24 @@ def _dispatch(args: argparse.Namespace, config: SandboxConfig) -> tuple[Any, int
                 data = pull_file(client, args.vm_id, args.remote_path, args.local_path)
                 return data, EXIT_OK
             if args.art_action == "rclone-copy":
+                rclone_conf_bytes = (
+                    load_rclone_conf_bytes(config, override_path=args.rclone_conf_path)
+                    if (not args.dry_run and args.vm_id)
+                    else None
+                )
                 data = upload_artifacts_rclone(
                     source_dir=args.source_dir,
                     agent=args.agent,
                     task_id=args.task_id,
-                    root_folder_id=args.root_folder_id,
-                    remote=args.remote,
-                    base_path=args.base_path,
+                    root_folder_id=args.root_folder_id or config.rclone_root_folder_id,
+                    remote=args.remote or config.rclone_remote,
+                    base_path=args.base_path or config.rclone_base_path,
                     operation=args.op,
                     dry_run=args.dry_run,
                     client=client if args.vm_id else None,
                     vm_id=args.vm_id,
+                    rclone_conf_bytes=rclone_conf_bytes,
+                    auto_install_rclone=not args.no_auto_install_rclone,
                 )
                 status = data.get("status_code")
                 exit_code = EXIT_OK if status in (None, 0) else EXIT_RUNTIME_ERROR
@@ -396,6 +435,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     as_json = bool(getattr(args, "json", False))
+    config: SandboxConfig | None = None
 
     try:
         config = SandboxConfig.from_env()
@@ -403,7 +443,7 @@ def main(argv: list[str] | None = None) -> int:
         _emit_ok(data, as_json=as_json)
         return exit_code
     except Exception as exc:
-        return _emit_error(exc, as_json=as_json)
+        return _emit_error(exc, as_json=as_json, config=config)
 
 
 if __name__ == "__main__":

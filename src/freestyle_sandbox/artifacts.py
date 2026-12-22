@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import re
+import secrets
 import shlex
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .exceptions import ArtifactSecurityError
+from .exceptions import ArtifactSecurityError, ConfigurationError, SandboxError
 
 if TYPE_CHECKING:
     from .client import FreestyleClient
@@ -18,10 +19,68 @@ FORBIDDEN_RCLONE_OPERATIONS = frozenset(
     {"sync", "purge", "delete", "deletefile", "move", "moveto", "rmdir", "rmdirs"}
 )
 
+TEMP_RCLONE_CONF_PREFIX = "/tmp/.freestyle-rclone-"
+TEMP_RCLONE_CONF_SUFFIX = ".conf"
+DEFAULT_RCLONE_INSTALL_TIMEOUT = 180.0
+
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 _SAFE_REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _SAFE_FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{5,128}$")
 _SAFE_PATH_RE = re.compile(r"^/?[A-Za-z0-9._/@-]+$")
+
+_BEARER_SECRET_RE = re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+|bearer\s+)[^\s\"',;]+")
+_SSH_SECRET_RE = re.compile(r"(ssh\s+[A-Za-z0-9._+-]+:)[^@\s\"']+@")
+_RCLONE_KV_SECRET_RE = re.compile(
+    r'(?i)(["\']?(?:access_token|refresh_token|client_secret|id_token|rclone_conf_base64)["\']?'
+    r"\s*[:=]\s*)"
+    r'(?:"[^"]*"|\'[^\']*\'|[^\s,}\]]+)'
+)
+_RCLONE_INI_TOKEN_RE = re.compile(r"(?im)^(\s*token\s*=\s*)\{[^\n]*\}")
+_RCLONE_INI_SECRET_RE = re.compile(r"(?im)^(\s*(?:client_secret|pass)\s*=\s*)[^\n]+")
+
+
+def redact_rclone_secrets(
+    text: str,
+    *,
+    api_key: str | None = None,
+    rclone_conf_bytes: bytes | None = None,
+    rclone_conf_base64: str | None = None,
+) -> str:
+    """Redact API keys, tokens, and rclone config secrets from text."""
+    result = text or ""
+    if api_key and api_key.strip():
+        result = result.replace(api_key.strip(), "***REDACTED***")
+    if rclone_conf_base64 and rclone_conf_base64.strip():
+        raw_b64 = rclone_conf_base64.strip()
+        if raw_b64 in result:
+            result = result.replace(raw_b64, "***REDACTED***")
+    if rclone_conf_bytes:
+        try:
+            decoded_conf = rclone_conf_bytes.decode("utf-8", errors="ignore").strip()
+        except Exception:
+            decoded_conf = ""
+        if decoded_conf and decoded_conf in result:
+            result = result.replace(decoded_conf, "***REDACTED***")
+        for line in decoded_conf.splitlines():
+            if "=" in line:
+                key, val = line.split("=", 1)
+                key_l = key.strip().lower()
+                val_s = val.strip()
+                if val_s and key_l in (
+                    "token",
+                    "access_token",
+                    "refresh_token",
+                    "client_secret",
+                    "pass",
+                ):
+                    result = result.replace(val_s, "***REDACTED***")
+
+    result = _BEARER_SECRET_RE.sub(r"\1***REDACTED***", result)
+    result = _SSH_SECRET_RE.sub(r"\1***REDACTED***@", result)
+    result = _RCLONE_INI_TOKEN_RE.sub(r"\1***REDACTED***", result)
+    result = _RCLONE_INI_SECRET_RE.sub(r"\1***REDACTED***", result)
+    result = _RCLONE_KV_SECRET_RE.sub(r"\1***REDACTED***", result)
+    return result
 
 
 def _check_no_traversal(value: str, field_name: str) -> None:
@@ -51,6 +110,16 @@ def _validate_source_dir(source_dir: str) -> str:
     _check_no_traversal(cleaned, "source_dir")
     if not _SAFE_PATH_RE.match(cleaned):
         raise ArtifactSecurityError(f"source_dir contains unsafe characters: {cleaned!r}.")
+    return cleaned
+
+
+def _validate_config_path(config_path: str) -> str:
+    if not config_path or not config_path.strip():
+        raise ArtifactSecurityError("config_path cannot be empty.")
+    cleaned = config_path.strip()
+    _check_no_traversal(cleaned, "config_path")
+    if not _SAFE_PATH_RE.match(cleaned):
+        raise ArtifactSecurityError(f"config_path contains unsafe characters: {cleaned!r}.")
     return cleaned
 
 
@@ -125,6 +194,7 @@ def build_rclone_copy_command(
     root_folder_id: str | None,
     operation: str = ALLOWED_RCLONE_OPERATION,
     dry_run: bool = False,
+    config_path: str | None = None,
 ) -> list[str]:
     """Build a strictly validated `rclone copy` argv list.
 
@@ -155,9 +225,58 @@ def build_rclone_copy_command(
         "--drive-root-folder-id",
         clean_folder_id,
     ]
+    if config_path is not None:
+        clean_config_path = _validate_config_path(config_path)
+        cmd.extend(["--config", clean_config_path])
     if dry_run:
         cmd.append("--dry-run")
     return cmd
+
+
+def ensure_rclone_installed(
+    client: FreestyleClient,
+    vm_id: str,
+    timeout_seconds: float = DEFAULT_RCLONE_INSTALL_TIMEOUT,
+) -> bool:
+    """Ensure `rclone` is installed inside the VM.
+
+    Returns `False` if `rclone` was already present, or `True` if installed now.
+    Raises `SandboxError` if installation or version verification fails.
+    """
+    check_res = client.exec_command(
+        vm_id,
+        "command -v rclone >/dev/null 2>&1",
+        timeout_seconds=min(timeout_seconds, 30.0),
+    )
+    if check_res.status_code == 0:
+        return False
+
+    install_cmd = (
+        "sudo apt-get update -qq && "
+        "DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq rclone && "
+        "rclone version"
+    )
+    install_res = client.exec_command(
+        vm_id,
+        install_cmd,
+        timeout_seconds=timeout_seconds,
+    )
+    if install_res.status_code != 0:
+        api_key = getattr(getattr(client, "config", None), "api_key", None)
+        stderr_preview = redact_rclone_secrets(
+            (install_res.stderr or install_res.stdout or "").strip(),
+            api_key=api_key,
+        )[:300]
+        raise SandboxError(
+            f"Failed to install rclone in VM {vm_id} (status={install_res.status_code}): "
+            f"{stderr_preview}",
+            code="RCLONE_INSTALL_FAILED",
+        )
+    return True
+
+
+def _generate_temp_rclone_conf_path() -> str:
+    return f"{TEMP_RCLONE_CONF_PREFIX}{secrets.token_hex(8)}{TEMP_RCLONE_CONF_SUFFIX}"
 
 
 def upload_artifacts_rclone(
@@ -173,14 +292,23 @@ def upload_artifacts_rclone(
     client: FreestyleClient | None = None,
     vm_id: str | None = None,
     timeout_seconds: float = 300.0,
+    rclone_conf_bytes: bytes | None = None,
+    auto_install_rclone: bool = True,
 ) -> dict[str, Any]:
     """Validate and optionally execute an `rclone copy` upload.
 
     When `dry_run=True`, returns the validated command and destination without
-    executing anything. When `client` and `vm_id` are supplied, executes inside
-    the VM via `exec-await`. Otherwise executes locally with `shell=False`.
+    executing anything, installing `rclone`, or requiring credentials.
+
+    When `client` and `vm_id` are supplied with `dry_run=False`:
+    1. Requires `rclone_conf_bytes` (injected strictly via Files API `write_file`,
+       never placed on the shell command line).
+    2. Optionally installs `rclone` inside the VM via `ensure_rclone_installed`.
+    3. Writes config to a random `/tmp/.freestyle-rclone-<16hex>.conf`, applies
+       `chmod 600`, executes `rclone copy --config ...`, and always removes the
+       temp file in a `finally` block.
     """
-    cmd = build_rclone_copy_command(
+    base_cmd = build_rclone_copy_command(
         source_dir=source_dir,
         remote=remote,
         base_path=base_path,
@@ -190,7 +318,7 @@ def upload_artifacts_rclone(
         operation=operation,
         dry_run=dry_run,
     )
-    destination = cmd[3]
+    destination = base_cmd[3]
 
     if dry_run:
         return {
@@ -198,24 +326,81 @@ def upload_artifacts_rclone(
             "dry_run": True,
             "vm_id": vm_id,
             "destination": destination,
-            "command": cmd,
+            "command": base_cmd,
         }
 
     if client is not None and vm_id:
-        res = client.exec_command(vm_id, shlex.join(cmd), timeout_seconds=timeout_seconds)
+        if not rclone_conf_bytes or not rclone_conf_bytes.strip():
+            raise ConfigurationError(
+                "rclone_conf_bytes is required for VM direct upload. "
+                "Set RCLONE_CONF_BASE64 or RCLONE_CONF_PATH (or pass --rclone-conf-path)."
+            )
+
+        cfg = getattr(client, "config", None)
+        api_key = getattr(cfg, "api_key", None)
+        conf_b64 = getattr(cfg, "rclone_conf_base64", None)
+
+        rclone_installed_now = False
+        if auto_install_rclone:
+            rclone_installed_now = ensure_rclone_installed(client, vm_id)
+
+        tmp_conf = _generate_temp_rclone_conf_path()
+        cmd = build_rclone_copy_command(
+            source_dir=source_dir,
+            remote=remote,
+            base_path=base_path,
+            agent=agent,
+            task_id=task_id,
+            root_folder_id=root_folder_id,
+            operation=operation,
+            dry_run=False,
+            config_path=tmp_conf,
+        )
+        shell_cmd = f"chmod 600 {shlex.quote(tmp_conf)} && {shlex.join(cmd)}"
+        config_cleaned = False
+
+        try:
+            # Security invariant: write raw config bytes via Files API only, never via shell.
+            client.write_file(vm_id, tmp_conf, rclone_conf_bytes)
+            res = client.exec_command(vm_id, shell_cmd, timeout_seconds=timeout_seconds)
+        finally:
+            try:
+                quoted_tmp = shlex.quote(tmp_conf)
+                clean_res = client.exec_command(
+                    vm_id,
+                    f"rm -f {quoted_tmp} && test ! -e {quoted_tmp}",
+                    timeout_seconds=30.0,
+                )
+                config_cleaned = clean_res.status_code == 0
+            except Exception:
+                config_cleaned = False
+
         return {
             "executed": True,
             "dry_run": False,
             "vm_id": vm_id,
             "destination": destination,
             "command": cmd,
+            "config_path": tmp_conf,
+            "rclone_installed_now": rclone_installed_now,
+            "config_cleaned": config_cleaned,
             "status_code": res.status_code,
-            "stdout": res.stdout,
-            "stderr": res.stderr,
+            "stdout": redact_rclone_secrets(
+                res.stdout,
+                api_key=api_key,
+                rclone_conf_bytes=rclone_conf_bytes,
+                rclone_conf_base64=conf_b64,
+            ),
+            "stderr": redact_rclone_secrets(
+                res.stderr,
+                api_key=api_key,
+                rclone_conf_bytes=rclone_conf_bytes,
+                rclone_conf_base64=conf_b64,
+            ),
         }
 
     proc = subprocess.run(
-        cmd,
+        base_cmd,
         shell=False,
         capture_output=True,
         text=True,
@@ -227,8 +412,8 @@ def upload_artifacts_rclone(
         "dry_run": False,
         "vm_id": None,
         "destination": destination,
-        "command": cmd,
+        "command": base_cmd,
         "status_code": proc.returncode,
-        "stdout": proc.stdout,
-        "stderr": proc.stderr,
+        "stdout": redact_rclone_secrets(proc.stdout, rclone_conf_bytes=rclone_conf_bytes),
+        "stderr": redact_rclone_secrets(proc.stderr, rclone_conf_bytes=rclone_conf_bytes),
     }

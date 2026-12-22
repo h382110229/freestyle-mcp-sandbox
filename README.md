@@ -34,6 +34,11 @@ Copy `.env.example` to `.env` or export directly (environment variables take pre
 | `SANDBOX_MAX_MINUTES` | `60` | Server-side `maxRunSeconds = max_minutes * 60` |
 | `SANDBOX_IDLE_TIMEOUT_SECONDS` | `300` | Server-side idle pause timeout |
 | `SANDBOX_MAX_CONCURRENT_VMS` | `4` | Concurrency guardrail limit before rejecting creation |
+| `RCLONE_CONF_BASE64` | *(optional)* | Base64-encoded `rclone.conf` for VM-direct uploads (recommended; never put on shell CLI) |
+| `RCLONE_CONF_PATH` | *(optional)* | Fallback local path to `rclone.conf` |
+| `RCLONE_REMOTE` | `gdrive` | Default `rclone` remote name |
+| `RCLONE_BASE_PATH` | `freestyle-sandbox` | Default remote base directory |
+| `RCLONE_ROOT_FOLDER_ID` | *(optional)* | Default Google Drive root folder ID (`--drive-root-folder-id`) |
 
 ## Quickstart CLI Examples
 
@@ -62,20 +67,28 @@ freestyle-sandbox ssh issue <vm_id> --user ubuntu --json
 freestyle-sandbox ssh revoke <identity_id> --json
 ```
 
-### `rclone.conf` Setup (for real Google Drive uploads)
+### `rclone.conf` Setup (VM-Direct Google Drive Uploads, No Local Relay)
 
-`--dry-run` works offline without `rclone` or OAuth credentials. For real uploads via `rclone copy` (never `sync`/`purge`/`delete`), install `rclone` and configure a Google Drive remote locally (typically `~/.config/rclone/rclone.conf`):
+`--dry-run` works offline without `rclone` or OAuth credentials. For real VM-direct uploads via `rclone copy` (never `sync`/`purge`/`delete`), configure your Google Drive remote locally once and export it as `RCLONE_CONF_BASE64`:
 
 ```bash
-rclone config          # Create a remote named e.g. "gdrive" with Google Drive OAuth
-freestyle-sandbox artifacts rclone-copy \
+# 1. Create a remote named e.g. "gdrive" once on your machine
+rclone config
+
+# 2. Encode rclone.conf as single-line Base64 (store in .env or secret manager, never commit)
+export RCLONE_CONF_BASE64="$(base64 -w 0 < ~/.config/rclone/rclone.conf)"   # macOS: base64 -i ~/.config/rclone/rclone.conf | tr -d '\n'
+export RCLONE_ROOT_FOLDER_ID="<GDRIVE_FOLDER_ID>"
+
+# 3. Upload directly from inside the VM (auto-installs rclone if missing, injects config via
+#    Files API to /tmp/.freestyle-rclone-<16hex>.conf with chmod 600, and deletes it in finally)
+freestyle-sandbox artifacts rclone-copy <vm_id> \
   --source-dir /workspace/demo/task1/out \
   --agent demo \
   --task-id task1 \
-  --root-folder-id <GDRIVE_FOLDER_ID> \
-  --remote gdrive \
   --json
 ```
+
+Credential precedence: `--rclone-conf-path` / `rclone_conf_path` > `RCLONE_CONF_BASE64` > `RCLONE_CONF_PATH`. Pass `--no-auto-install-rclone` (`auto_install_rclone=False` in MCP) if `rclone` is already baked into a custom snapshot.
 
 > **Note on paused-state reads:** `SandboxRunner.run(..., on_exit="pause")` executes a best-effort `sync` before calling `pause_vm` so newly written files are flushed and immediately readable via `artifacts pull` while the VM remains `paused`.
 

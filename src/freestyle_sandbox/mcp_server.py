@@ -10,15 +10,14 @@ from __future__ import annotations
 
 import argparse
 import logging
-import re
 import sys
 from collections.abc import Callable
 from typing import Any, Literal
 
 from . import __version__
-from .artifacts import pull_file, upload_artifacts_rclone
+from .artifacts import pull_file, redact_rclone_secrets, upload_artifacts_rclone
 from .client import FreestyleClient, NetworkMode
-from .config import DEFAULT_SNAPSHOT, MANAGED_BY_LABEL, SandboxConfig
+from .config import DEFAULT_SNAPSHOT, MANAGED_BY_LABEL, SandboxConfig, load_rclone_conf_bytes
 from .exceptions import ConfigurationError, SandboxError
 from .sandbox import OnExitMode, SandboxRunner
 from .ssh import issue_ssh_access, revoke_ssh_access
@@ -42,9 +41,6 @@ DEFAULT_HTTP_PORT = 8765
 DEFAULT_HTTP_PATH = "/mcp"
 DEFAULT_LOG_LEVEL = "WARNING"
 
-_BEARER_RE = re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+|bearer\s+)[^\s\"',;]+")
-_SSH_TOKEN_RE = re.compile(r"(ssh\s+[A-Za-z0-9._+-]+:)[^@\s\"']+@")
-
 logger = logging.getLogger("freestyle_sandbox.mcp_server")
 
 
@@ -59,13 +55,20 @@ def _configure_stderr_logging(level: str = DEFAULT_LOG_LEVEL) -> None:
     root.setLevel(numeric)
 
 
-def _sanitize_error_message(message: str, api_key: str | None = None) -> str:
-    """Redact potential Bearer tokens, SSH tokens, and API keys from error text."""
-    text = message or ""
-    if api_key and api_key.strip() and api_key.strip() in text:
-        text = text.replace(api_key.strip(), "***REDACTED***")
-    text = _BEARER_RE.sub(r"\1***REDACTED***", text)
-    text = _SSH_TOKEN_RE.sub(r"\1***REDACTED***@", text)
+def _sanitize_error_message(
+    message: str,
+    api_key: str | None = None,
+    *,
+    rclone_conf_bytes: bytes | None = None,
+    rclone_conf_base64: str | None = None,
+) -> str:
+    """Redact potential Bearer tokens, SSH tokens, API keys, and rclone secrets."""
+    text = redact_rclone_secrets(
+        message or "",
+        api_key=api_key,
+        rclone_conf_bytes=rclone_conf_bytes,
+        rclone_conf_base64=rclone_conf_base64,
+    )
     return text[:500]
 
 
@@ -73,15 +76,24 @@ def _ok(data: Any) -> dict[str, Any]:
     return {"ok": True, "data": data}
 
 
-def _err(exc: Exception, api_key: str | None = None) -> dict[str, Any]:
+def _err(
+    exc: Exception,
+    api_key: str | None = None,
+    *,
+    rclone_conf_base64: str | None = None,
+) -> dict[str, Any]:
     if isinstance(exc, SandboxError):
         code = exc.code
         err_type = type(exc).__name__
-        message = _sanitize_error_message(exc.message, api_key=api_key)
+        message = _sanitize_error_message(
+            exc.message, api_key=api_key, rclone_conf_base64=rclone_conf_base64
+        )
     else:
         code = "INTERNAL_ERROR"
         err_type = type(exc).__name__
-        message = _sanitize_error_message(str(exc), api_key=api_key)
+        message = _sanitize_error_message(
+            str(exc), api_key=api_key, rclone_conf_base64=rclone_conf_base64
+        )
     return {
         "ok": False,
         "error": {
@@ -194,15 +206,17 @@ def create_mcp_server(
 
     def _run_with_client(fn: Callable[[SandboxConfig, FreestyleClient], Any]) -> dict[str, Any]:
         api_key: str | None = None
+        rclone_conf_base64: str | None = None
         try:
             config = resolve_config()
             api_key = config.api_key
+            rclone_conf_base64 = config.rclone_conf_base64
             with build_client(config) as client:
                 data = fn(config, client)
             return _ok(data)
         except Exception as exc:
             logger.debug("MCP tool error: %s", type(exc).__name__)
-            return _err(exc, api_key=api_key)
+            return _err(exc, api_key=api_key, rclone_conf_base64=rclone_conf_base64)
 
     @mcp.tool(
         name="sandbox_run",
@@ -344,71 +358,92 @@ def create_mcp_server(
         description=(
             "Validate or execute a strictly guarded `rclone copy` upload. "
             "Only `copy` is allowed (`sync`/`purge`/`delete` are rejected), "
-            "`root_folder_id` is mandatory, and `dry_run` defaults to True."
+            "`root_folder_id` is mandatory (or set RCLONE_ROOT_FOLDER_ID), and "
+            "`dry_run` defaults to True. When executing inside a VM, injects "
+            "rclone.conf via Files API only and deletes it in a finally block."
         ),
     )
     def sandbox_artifacts_rclone_copy(
         source_dir: str,
         agent: str,
         task_id: str,
-        root_folder_id: str,
-        remote: str = "gdrive",
-        base_path: str = "freestyle-sandbox",
+        root_folder_id: str | None = None,
+        remote: str | None = None,
+        base_path: str | None = None,
         operation: str = "copy",
         dry_run: bool = True,
         vm_id: str | None = None,
         timeout_seconds: float = 300.0,
+        auto_install_rclone: bool = True,
+        rclone_conf_path: str | None = None,
     ) -> dict[str, Any]:
         if dry_run:
+            api_key: str | None = None
+            rclone_conf_base64: str | None = None
             try:
+                config = resolve_config()
+                api_key = config.api_key
+                rclone_conf_base64 = config.rclone_conf_base64
                 data = upload_artifacts_rclone(
                     source_dir=source_dir,
                     agent=agent,
                     task_id=task_id,
-                    root_folder_id=root_folder_id,
-                    remote=remote,
-                    base_path=base_path,
+                    root_folder_id=root_folder_id or config.rclone_root_folder_id,
+                    remote=remote or config.rclone_remote,
+                    base_path=base_path or config.rclone_base_path,
                     operation=operation,
                     dry_run=True,
                     vm_id=vm_id,
                     timeout_seconds=timeout_seconds,
+                    auto_install_rclone=auto_install_rclone,
                 )
                 return _ok(data)
             except Exception as exc:
-                return _err(exc)
+                return _err(exc, api_key=api_key, rclone_conf_base64=rclone_conf_base64)
 
         if vm_id:
-            return _run_with_client(
-                lambda _cfg, client: upload_artifacts_rclone(
+
+            def _op_vm(config: SandboxConfig, client: FreestyleClient) -> dict[str, Any]:
+                conf_bytes = load_rclone_conf_bytes(config, override_path=rclone_conf_path)
+                return upload_artifacts_rclone(
                     source_dir=source_dir,
                     agent=agent,
                     task_id=task_id,
-                    root_folder_id=root_folder_id,
-                    remote=remote,
-                    base_path=base_path,
+                    root_folder_id=root_folder_id or config.rclone_root_folder_id,
+                    remote=remote or config.rclone_remote,
+                    base_path=base_path or config.rclone_base_path,
                     operation=operation,
                     dry_run=False,
                     client=client,
                     vm_id=vm_id,
                     timeout_seconds=timeout_seconds,
+                    rclone_conf_bytes=conf_bytes,
+                    auto_install_rclone=auto_install_rclone,
                 )
-            )
 
+            return _run_with_client(_op_vm)
+
+        api_key = None
+        rclone_conf_base64 = None
         try:
+            config = resolve_config()
+            api_key = config.api_key
+            rclone_conf_base64 = config.rclone_conf_base64
             data = upload_artifacts_rclone(
                 source_dir=source_dir,
                 agent=agent,
                 task_id=task_id,
-                root_folder_id=root_folder_id,
-                remote=remote,
-                base_path=base_path,
+                root_folder_id=root_folder_id or config.rclone_root_folder_id,
+                remote=remote or config.rclone_remote,
+                base_path=base_path or config.rclone_base_path,
                 operation=operation,
                 dry_run=False,
                 timeout_seconds=timeout_seconds,
+                auto_install_rclone=auto_install_rclone,
             )
             return _ok(data)
         except Exception as exc:
-            return _err(exc)
+            return _err(exc, api_key=api_key, rclone_conf_base64=rclone_conf_base64)
 
     @mcp.tool(
         name="sandbox_ssh_issue",

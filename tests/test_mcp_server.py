@@ -133,12 +133,17 @@ def test_sanitize_error_message_redacts_secrets() -> None:
     raw = (
         f"Failed with api_key={FAKE_API_KEY}, "
         f"Authorization: Bearer another_secret_tok, "
-        f"cmd=ssh vm1+ubuntu:{FAKE_SSH_TOKEN}@beta-ssh.freestyle.sh"
+        f"cmd=ssh vm1+ubuntu:{FAKE_SSH_TOKEN}@beta-ssh.freestyle.sh, "
+        'refresh_token="1//ref_secret", access_token="ya29.acc_secret", '
+        "client_secret=cs_secret_val"
     )
     sanitized = _sanitize_error_message(raw, api_key=FAKE_API_KEY)
     assert FAKE_API_KEY not in sanitized
     assert "another_secret_tok" not in sanitized
     assert FAKE_SSH_TOKEN not in sanitized
+    assert "1//ref_secret" not in sanitized
+    assert "ya29.acc_secret" not in sanitized
+    assert "cs_secret_val" not in sanitized
     assert "***REDACTED***" in sanitized
 
 
@@ -332,6 +337,64 @@ def test_artifacts_pull_and_rclone_guardrails(tmp_path: Path) -> None:
     )
     assert rc_sync["ok"] is False
     assert rc_sync["error"]["type"] == "ArtifactSecurityError"
+
+
+def test_mcp_rclone_vm_direct_upload_and_cleanup() -> None:
+    import base64
+
+    conf = (
+        b"[gdrive]\n"
+        b"type = drive\n"
+        b'token = {"access_token":"ya29.mcp_tok","refresh_token":"1//mcp_ref"}\n'
+    )
+    b64 = base64.b64encode(conf).decode("ascii")
+    writes: list[bytes] = []
+    execs: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "PUT" and req.url.path == "/v5/vms/vm-mcp/fs/write":
+            writes.append(req.content)
+            return httpx.Response(200, json={"ok": True})
+        if req.method == "POST" and req.url.path == "/v5/vms/vm-mcp/exec-await":
+            cmd = json.loads(req.content)["command"]
+            execs.append(cmd)
+            if "command -v rclone" in cmd:
+                return httpx.Response(200, json={"statusCode": 0, "stdout": "", "stderr": ""})
+            return httpx.Response(
+                200,
+                json={
+                    "statusCode": 0,
+                    "stdout": "ok refresh_token=1//mcp_ref",
+                    "stderr": "",
+                },
+            )
+        raise AssertionError(f"Unexpected request: {req.method} {req.url}")
+
+    cfg = SandboxConfig(
+        api_key=FAKE_API_KEY,
+        base_url="https://api.freestyle.test",
+        rclone_conf_base64=b64,
+        rclone_root_folder_id="1McpFolderId12345",
+    )
+    server = _make_server(handler, config_override=cfg)
+    res = _call_tool(
+        server,
+        "sandbox_artifacts_rclone_copy",
+        {
+            "source_dir": "/workspace/a/t/out",
+            "agent": "agent1",
+            "task_id": "task1",
+            "vm_id": "vm-mcp",
+            "dry_run": False,
+        },
+    )
+    assert res["ok"] is True
+    assert res["data"]["config_cleaned"] is True
+    assert res["data"]["rclone_installed_now"] is False
+    assert writes == [conf]
+    assert all("ya29.mcp_tok" not in c and "1//mcp_ref" not in c for c in execs)
+    assert "1//mcp_ref" not in json.dumps(res)
+    assert any(c.startswith("rm -f /tmp/.freestyle-rclone-") for c in execs)
 
 
 def test_ssh_issue_masked_by_default_and_revoke() -> None:
