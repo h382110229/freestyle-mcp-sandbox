@@ -86,3 +86,22 @@ freestyle-sandbox ssh revoke <identity_id> --json
 4. **No leaked VMs**: Use `--on-exit delete` for ephemeral runs and verify `runningCount: 0` with `freestyle-sandbox vm list --json`.
 5. **No destructive rclone ops**: Only `rclone copy` with `--drive-root-folder-id` and destination `<remote>:<base>/<agent>/<task_id>/` is permitted.
 6. **Secret hygiene**: Never print or log `FREESTYLE_API_KEY` or unmasked SSH tokens.
+
+## MCP Server Tool Mapping (`freestyle-sandbox-mcp`)
+
+When connected over MCP (`stdio` or local Streamable HTTP at `127.0.0.1:8765/mcp`), use the following 1:1 tool equivalents (all enforce the same Core guardrails and return `{"ok": true|false, ...}`):
+
+| CLI Command | MCP Tool | Notes |
+| --- | --- | --- |
+| `run` | `sandbox_run` | Defaults: `freestyle/ubuntu-sm`, `public`, `on_exit="delete"`, `max_minutes=60` |
+| `vm list` | `sandbox_vm_list` | Supports `state` and `managed_only` filters |
+| `vm get` | `sandbox_vm_get` | Fetch single VM by ID or slug |
+| `vm exec` | `sandbox_vm_exec` | Supports `timeout_seconds`, `linux_user`, `env`, `background_after_secs` |
+| `vm pause` | `sandbox_vm_pause` | Pause running VM |
+| `vm start` | `sandbox_vm_start` | Resume paused/stopped VM |
+| `vm delete` | `sandbox_vm_delete` | Delete VM |
+| `artifacts pull` | `sandbox_artifacts_pull` | Pull file via v5 Files API |
+| `artifacts rclone-copy` | `sandbox_artifacts_rclone_copy` | `dry_run=True` default; `copy` only; requires `root_folder_id` |
+| `ssh issue` | `sandbox_ssh_issue` | Returns `ssh_command_masked` unless `reveal_token=True` |
+| `ssh revoke` | `sandbox_ssh_revoke` | Revoke tokens and delete temporary Identity |
+| `cleanup` | `sandbox_cleanup` | `apply=False` dry-run default; managed VMs only |

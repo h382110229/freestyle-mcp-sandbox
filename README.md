@@ -1,6 +1,6 @@
 # freestyle-mcp-sandbox
 
-On-demand isolated Linux VM sandbox for AI agents powered by Freestyle v5 REST API (Python Core, JSON-first CLI, and upcoming Phase 2 MCP Server).
+On-demand isolated Linux VM sandbox for AI agents powered by Freestyle v5 REST API (Python Core, JSON-first CLI, and `mcp>=1.2.0` MCP Server).
 
 ## Architecture Overview
 
@@ -11,7 +11,8 @@ On-demand isolated Linux VM sandbox for AI agents powered by Freestyle v5 REST A
 - **`src/freestyle_sandbox/artifacts.py`**: Lightweight `pull_file` via v5 Files API and strictly guarded `rclone copy` builder/executor (forbids `sync`/`purge`/`delete`, requires `--drive-root-folder-id`, validates against path traversal).
 - **`src/freestyle_sandbox/ssh.py`**: Single-VM scoped temporary SSH Identity/Token issuance (masked by default) and revocation.
 - **`src/freestyle_sandbox/cli.py`**: JSON-first CLI (`freestyle-sandbox`) with unified `{"ok": true|false, ...}` envelopes and standard exit codes (`0`, `1`, `2`, `124`).
-- **`skill/SKILL.md`**: Agent skill specification for invoking the CLI safely.
+- **`src/freestyle_sandbox/mcp_server.py`**: MCP Server (`freestyle-sandbox-mcp`) reusing the Core layer 100%, compatible with `mcp` 1.x (`FastMCP`) and 2.x (`MCPServer`), supporting `stdio` and local Streamable HTTP (`127.0.0.1` default).
+- **`skill/SKILL.md`**: Agent skill specification for invoking the CLI and MCP tools safely.
 
 ## Installation
 
@@ -59,6 +60,52 @@ freestyle-sandbox artifacts rclone-copy \
 freestyle-sandbox ssh issue <vm_id> --user ubuntu --json
 freestyle-sandbox ssh revoke <identity_id> --json
 ```
+
+## MCP Server (`freestyle-sandbox-mcp`)
+
+The MCP server exposes 12 tools backed strictly by the Python Core layer and returns redacted JSON envelopes (`{"ok": true, "data": ...}` or `{"ok": false, "error": {...}}`). Compatible with `mcp>=1.2.0` (both 1.x `FastMCP` and 2.x `MCPServer`).
+
+### `stdio` Client Configuration Example
+
+```json
+{
+  "mcpServers": {
+    "freestyle-sandbox": {
+      "command": "freestyle-sandbox-mcp",
+      "args": ["--transport", "stdio"],
+      "env": {
+        "FREESTYLE_API_KEY": "${FREESTYLE_API_KEY}"
+      }
+    }
+  }
+}
+```
+
+### Streamable HTTP Mode (Local Loopback Default)
+
+```bash
+# Default binds strictly to 127.0.0.1:8765/mcp (never exposes 0.0.0.0 by default)
+freestyle-sandbox-mcp --transport streamable-http --host 127.0.0.1 --port 8765 --path /mcp
+```
+
+All logs are routed to `stderr` so `stdio` JSON-RPC `stdout` remains unpolluted.
+
+### MCP Tool Reference (12 Tools)
+
+| Tool | Purpose | Key Defaults / Guardrails |
+| --- | --- | --- |
+| `sandbox_run` | Run isolated command via `SandboxRunner.run()` | `snapshot_id="freestyle/ubuntu-sm"`, `network="public"`, `on_exit="delete"`, `max_minutes=60`, `timeout_seconds=300`, concurrency quota guard |
+| `sandbox_vm_list` | List VMs and state counts | Optional `state` and `managed_only` filters |
+| `sandbox_vm_get` | Get single VM details | Read-only lookup by ID or slug |
+| `sandbox_vm_exec` | Execute command on an existing VM | Supports `timeout_seconds`, `linux_user`, `env`, `background_after_secs` |
+| `sandbox_vm_pause` | Pause a running VM | Optional `wait=False` |
+| `sandbox_vm_start` | Start/resume a paused or stopped VM | Optional `wait=False` |
+| `sandbox_vm_delete` | Permanently delete a VM | Returns `{"vm_id", "deleted"}` |
+| `sandbox_artifacts_pull` | Pull file via v5 Files API | Blocks path traversal; works on running & paused VMs |
+| `sandbox_artifacts_rclone_copy` | Guarded `rclone copy` validator/runner | Rejects `sync`/`purge`/`delete`, requires `root_folder_id`, `dry_run=True` default |
+| `sandbox_ssh_issue` | Issue scoped temporary SSH Identity/Token | Returns `ssh_command_masked` only unless `reveal_token=True` |
+| `sandbox_ssh_revoke` | Revoke tokens and delete temporary Identity | Removes all tokens then deletes Identity |
+| `sandbox_cleanup` | Inventory or delete managed VMs | `apply=False` (dry-run) by default; scoped to `managed_by=freestyle-mcp-sandbox` |
 
 ## Development & Tests
 
