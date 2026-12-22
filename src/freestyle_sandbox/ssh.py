@@ -27,7 +27,7 @@ class SshAccess:
 
     def ssh_command(self, *, reveal_token: bool = False) -> str:
         token_part = self._token if reveal_token else self.token_preview
-        return f"ssh {self.linux_user}+{self.vm_id}:{token_part}@{self.ssh_host}"
+        return f"ssh {self.vm_id}+{self.linux_user}:{token_part}@{self.ssh_host}"
 
     def to_dict(self, *, reveal_token: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {

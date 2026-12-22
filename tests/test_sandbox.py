@@ -121,6 +121,7 @@ def test_runner_finally_cleans_up_on_exec_exception() -> None:
 
 def test_runner_pause_on_exit() -> None:
     paused = False
+    events: list[str] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
         nonlocal paused
@@ -131,8 +132,11 @@ def test_runner_pause_on_exit() -> None:
         if req.method == "POST" and req.url.path == "/v5/vms":
             return httpx.Response(201, json={"id": "vm-pause-1", "state": "running"})
         if req.method == "POST" and req.url.path == "/v5/vms/vm-pause-1/exec-await":
+            body = json.loads(req.content.decode())
+            events.append("sync" if body.get("command") == "sync" else "exec")
             return httpx.Response(200, json={"statusCode": 0, "stdout": "", "stderr": ""})
         if req.method == "POST" and req.url.path == "/v5/vms/vm-pause-1/pause":
+            events.append("pause")
             paused = True
             return httpx.Response(200, json={"id": "vm-pause-1", "state": "paused"})
         raise AssertionError(f"Unexpected: {req.method} {req.url}")
@@ -141,6 +145,7 @@ def test_runner_pause_on_exit() -> None:
         result = SandboxRunner(client).run("echo hi", on_exit="pause")
 
     assert paused is True
+    assert events == ["exec", "sync", "pause"]
     assert result.cleanup_action == "pause"
     assert result.cleanup_ok is True
 

@@ -179,6 +179,11 @@ class SandboxRunner:
                 if on_exit == "delete":
                     self.client.delete_vm(vm_id)
                 else:
+                    # Flush guest page cache so paused-state fs/read sees newly written files.
+                    try:
+                        self.client.exec_command(vm_id, "sync", timeout_seconds=10.0)
+                    except Exception:
+                        pass
                     self.client.pause_vm(vm_id)
                 cleanup_ok = True
             except Exception as exc:

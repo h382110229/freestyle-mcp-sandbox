@@ -58,8 +58,26 @@ freestyle-sandbox artifacts rclone-copy \
 
 # Issue & revoke temporary single-VM SSH credentials (masked by default)
 freestyle-sandbox ssh issue <vm_id> --user ubuntu --json
+# Connection format: ssh <vm_id>+<linux_user>:<token>@beta-ssh.freestyle.sh
 freestyle-sandbox ssh revoke <identity_id> --json
 ```
+
+### `rclone.conf` Setup (for real Google Drive uploads)
+
+`--dry-run` works offline without `rclone` or OAuth credentials. For real uploads via `rclone copy` (never `sync`/`purge`/`delete`), install `rclone` and configure a Google Drive remote locally (typically `~/.config/rclone/rclone.conf`):
+
+```bash
+rclone config          # Create a remote named e.g. "gdrive" with Google Drive OAuth
+freestyle-sandbox artifacts rclone-copy \
+  --source-dir /workspace/demo/task1/out \
+  --agent demo \
+  --task-id task1 \
+  --root-folder-id <GDRIVE_FOLDER_ID> \
+  --remote gdrive \
+  --json
+```
+
+> **Note on paused-state reads:** `SandboxRunner.run(..., on_exit="pause")` executes a best-effort `sync` before calling `pause_vm` so newly written files are flushed and immediately readable via `artifacts pull` while the VM remains `paused`.
 
 ## MCP Server (`freestyle-sandbox-mcp`)
 
