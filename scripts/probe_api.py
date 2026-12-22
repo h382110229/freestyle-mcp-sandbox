@@ -219,6 +219,49 @@ def run_live(base_url: str, api_key: str, snapshot_id: str) -> int:
                 _raise_for_error(resp, "4-verify-paused")
                 _log("4-verify-paused", "Verified VM paused", _redact_vm(resp.json()))
 
+            # 4b. Non-blocking read-only check: can fs/read serve from a paused VM?
+            try:
+                fs_resp, fs_ms = _request(
+                    client,
+                    "GET",
+                    f"/v5/vms/{vm_id}/fs/read?path=/etc/hostname",
+                    step="4b-paused-fs-read",
+                )
+                content_type = fs_resp.headers.get("content-type", "")
+                if fs_resp.is_success:
+                    body_preview = fs_resp.text.strip()[:200]
+                    _log(
+                        "4b-paused-fs-read",
+                        f"Non-blocking result: HTTP {fs_resp.status_code} ({fs_ms:.1f} ms)",
+                        {
+                            "statusCode": fs_resp.status_code,
+                            "elapsedMs": round(fs_ms, 1),
+                            "contentType": content_type,
+                            "bodyLength": len(fs_resp.content),
+                            "preview": body_preview,
+                        },
+                    )
+                else:
+                    try:
+                        err_summary: Any = fs_resp.json()
+                    except Exception:
+                        err_summary = {"raw": fs_resp.text[:300]}
+                    _log(
+                        "4b-paused-fs-read",
+                        f"Non-blocking result: HTTP {fs_resp.status_code} ({fs_ms:.1f} ms)",
+                        {
+                            "statusCode": fs_resp.status_code,
+                            "elapsedMs": round(fs_ms, 1),
+                            "contentType": content_type,
+                            "error": err_summary,
+                        },
+                    )
+            except Exception as exc:
+                _log(
+                    "4b-paused-fs-read",
+                    f"Non-blocking request error: {type(exc).__name__}: {exc}",
+                )
+
             # 5. Start VM and verify state recovers to running
             resp, _ = _request(client, "POST", f"/v5/vms/{vm_id}/start", step="5-start")
             _raise_for_error(resp, "5-start")
