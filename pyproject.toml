@@ -19,6 +19,9 @@ dev = [
     "ruff>=0.6.0",
 ]
 
+[project.scripts]
+freestyle-sandbox = "freestyle_sandbox.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
