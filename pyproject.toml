@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "freestyle-mcp-sandbox"
-version = "0.1.0"
+version = "0.1.1"
 description = "On-demand isolated Linux VM sandbox for AI agents powered by Freestyle"
 readme = "README.md"
 requires-python = ">=3.11"

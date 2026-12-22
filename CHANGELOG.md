@@ -2,6 +2,23 @@
 
 All notable changes to `freestyle-mcp-sandbox` will be documented in this file.
 
+## [0.1.1] - 2026-12-22
+
+Implements **Plan B**: zero-local-relay VM-direct `rclone copy` uploads with automatic `rclone` installation, Files API credential injection, and `finally` burn-after-reading cleanup.
+
+### Added
+- **`config.py` & `.env.example`**:
+  - Optional rclone settings on `SandboxConfig`: `rclone_conf_base64` (`RCLONE_CONF_BASE64`), `rclone_conf_path` (`RCLONE_CONF_PATH`), `rclone_remote` (`RCLONE_REMOTE`, default `"gdrive"`), `rclone_base_path` (`RCLONE_BASE_PATH`, default `"freestyle-sandbox"`), and `rclone_root_folder_id` (`RCLONE_ROOT_FOLDER_ID`).
+  - `load_rclone_conf_bytes(config, override_path=None)` with strict precedence (`override_path` > `RCLONE_CONF_BASE64` > `RCLONE_CONF_PATH`), strict base64 validation, and clear error guidance without leaking secret values.
+- **`artifacts.py`**:
+  - `config_path` parameter (validated) on `build_rclone_copy_command(...)` appending `--config <path>`.
+  - `ensure_rclone_installed(client, vm_id, timeout_seconds=180.0)` checking `command -v rclone` and installing silently via `sudo apt-get` when missing.
+  - `redact_rclone_secrets(...)` masking `access_token`, `refresh_token`, `client_secret`, INI `token = {...}`, `RCLONE_CONF_BASE64`, Bearer tokens, SSH tokens, and API keys.
+  - Upgraded `upload_artifacts_rclone(...)` with `rclone_conf_bytes` and `auto_install_rclone=True`: injects config solely via `client.write_file()` (Files API, never shell command line) to random `/tmp/.freestyle-rclone-<16hex>.conf`, applies `chmod 600`, executes `rclone copy --config ...`, and always removes the temp file in `finally` returning `rclone_installed_now` and `config_cleaned`.
+- **CLI & MCP passthrough**:
+  - CLI `freestyle-sandbox artifacts rclone-copy`: added `--rclone-conf-path`, `--no-auto-install-rclone`, and env fallback for `--root-folder-id`, `--remote`, and `--base-path`.
+  - MCP `sandbox_artifacts_rclone_copy`: added `auto_install_rclone: bool = True`, `rclone_conf_path: str | None = None`, env fallback, and expanded secret redaction.
+
 ## [0.1.0] - 2026-12-22
 
 First release of `freestyle-mcp-sandbox`: on-demand isolated Linux VM sandboxes for AI agents powered by the Freestyle v5 REST API.

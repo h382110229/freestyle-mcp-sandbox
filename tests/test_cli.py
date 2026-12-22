@@ -158,3 +158,53 @@ def test_cli_timeout_and_api_error_exit_codes(
     rc_api = cli.main(["vm", "list", "--json"])
     assert rc_api == 1
     assert json.loads(capsys.readouterr().out)["error"]["code"] == "BAD_REQUEST"
+
+
+def test_cli_rclone_vm_upload_with_env_base64_and_fallback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import base64
+
+    conf = b"[gdrive]\ntype = drive\nclient_secret = cli_secret_val\n"
+    b64 = base64.b64encode(conf).decode("ascii")
+    monkeypatch.setenv("RCLONE_CONF_BASE64", b64)
+    monkeypatch.setenv("RCLONE_ROOT_FOLDER_ID", "1EnvFolderId12345")
+
+    writes: list[bytes] = []
+    execs: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "PUT" and req.url.path == "/v5/vms/vm-rc/fs/write":
+            writes.append(req.content)
+            return httpx.Response(200, json={"ok": True})
+        if req.method == "POST" and req.url.path == "/v5/vms/vm-rc/exec-await":
+            cmd = json.loads(req.content)["command"]
+            execs.append(cmd)
+            if "command -v rclone" in cmd:
+                return httpx.Response(200, json={"statusCode": 0, "stdout": "", "stderr": ""})
+            return httpx.Response(200, json={"statusCode": 0, "stdout": "done\n", "stderr": ""})
+        raise AssertionError(f"Unexpected: {req.method} {req.url}")
+
+    _patch_client(monkeypatch, handler)
+    rc = cli.main(
+        [
+            "artifacts",
+            "rclone-copy",
+            "vm-rc",
+            "--source-dir",
+            "/workspace/a/t/out",
+            "--agent",
+            "a",
+            "--task-id",
+            "t",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["config_cleaned"] is True
+    assert payload["data"]["rclone_installed_now"] is False
+    assert writes == [conf]
+    assert all("cli_secret_val" not in c for c in execs)
+    assert any(c.startswith("rm -f /tmp/.freestyle-rclone-") for c in execs)

@@ -80,7 +80,7 @@ freestyle-sandbox ssh revoke <identity_id> --json
 
 Exact Freestyle SSH gateway format: `ssh <vm_id>+<linux_user>:<token>@beta-ssh.freestyle.sh`.
 
-> **Artifacts note:** `artifacts rclone-copy --dry-run` works without OAuth credentials. Real Google Drive uploads require a locally configured `rclone.conf` (via `rclone config`). For `on_exit=pause`, `SandboxRunner` runs a best-effort `sync` before pausing so `artifacts pull` sees newly written files while the VM stays `paused`.
+> **Artifacts note (v0.1.1 VM-direct upload):** `artifacts rclone-copy --dry-run` works offline without OAuth credentials. For real VM-direct uploads to Google Drive without local relay, encode your local `~/.config/rclone/rclone.conf` via `base64 -w 0 < ~/.config/rclone/rclone.conf` into `RCLONE_CONF_BASE64` (and optionally set `RCLONE_ROOT_FOLDER_ID`). When running with `<vm_id>` and `dry_run=False`, `freestyle-sandbox` auto-installs `rclone` if missing, injects the config solely via the Files API (`write_file`) to a random `/tmp/.freestyle-rclone-<16hex>.conf` with `chmod 600`, executes `rclone copy --config ...`, and always deletes the temp config in `finally` (returning `config_cleaned`). Pass `--no-auto-install-rclone` (`auto_install_rclone=False`) to skip installation. For `on_exit=pause`, `SandboxRunner` runs a best-effort `sync` before pausing so `artifacts pull` sees newly written files while the VM stays `paused`.
 
 ## Free-Tier & Safety Guardrails
 
