@@ -133,7 +133,7 @@ def test_sanitize_error_message_redacts_secrets() -> None:
     raw = (
         f"Failed with api_key={FAKE_API_KEY}, "
         f"Authorization: Bearer another_secret_tok, "
-        f"cmd=ssh ubuntu+vm1:{FAKE_SSH_TOKEN}@beta-ssh.freestyle.sh"
+        f"cmd=ssh vm1+ubuntu:{FAKE_SSH_TOKEN}@beta-ssh.freestyle.sh"
     )
     sanitized = _sanitize_error_message(raw, api_key=FAKE_API_KEY)
     assert FAKE_API_KEY not in sanitized

@@ -148,11 +148,11 @@ def test_ssh_issue_masks_by_default_and_revokes_cleanly() -> None:
         masked = access.to_dict(reveal_token=False)
         assert "token" not in masked
         assert secret_token not in masked["ssh_command"]
-        assert "fsto...7654" in masked["ssh_command"]
+        assert masked["ssh_command"] == "ssh vm-1+ubuntu:fsto...7654@beta-ssh.freestyle.sh"
 
         revealed = access.to_dict(reveal_token=True)
         assert revealed["token"] == secret_token
-        assert secret_token in revealed["ssh_command"]
+        assert revealed["ssh_command"] == f"ssh vm-1+ubuntu:{secret_token}@beta-ssh.freestyle.sh"
 
         revoked = revoke_ssh_access(client, access.identity_id)
         assert revoked == {

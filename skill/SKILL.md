@@ -78,6 +78,10 @@ freestyle-sandbox ssh issue <vm_id> --user ubuntu --reveal-token --json
 freestyle-sandbox ssh revoke <identity_id> --json
 ```
 
+Exact Freestyle SSH gateway format: `ssh <vm_id>+<linux_user>:<token>@beta-ssh.freestyle.sh`.
+
+> **Artifacts note:** `artifacts rclone-copy --dry-run` works without OAuth credentials. Real Google Drive uploads require a locally configured `rclone.conf` (via `rclone config`). For `on_exit=pause`, `SandboxRunner` runs a best-effort `sync` before pausing so `artifacts pull` sees newly written files while the VM stays `paused`.
+
 ## Free-Tier & Safety Guardrails
 
 1. **Snapshot default**: Always defaults to `freestyle/ubuntu-sm`.
